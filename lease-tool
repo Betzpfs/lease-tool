@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""Coordinate jobs that share a named resource on one host."""
+
+from __future__ import annotations
+
+import argparse
+import math
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+import uuid
+from contextlib import closing
+from pathlib import Path
+
+DEFAULT_TTL = 900
+MIN_TTL = 30
+MAX_TTL = 86_400
+SCHEMA_VERSION = 1
+LABEL_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
+TOKEN_RE = re.compile(r"[0-9a-f]{32}")
+OPTIONS = {
+    "claim": {"holder", "ttl", "note", "force"},
+    "renew": {"holder", "token", "ttl", "note"},
+    "check": {"holder", "token"},
+    "release": {"holder", "token", "note"},
+    "status": set(),
+}
+
+
+def git_lease_dir() -> Path:
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            capture_output=True,
+        )
+    except FileNotFoundError:
+        raise OSError("Git not found; set a lease directory") from None
+    if result.returncode:
+        detail = os.fsdecode(result.stderr).strip()
+        raise OSError(f"set a lease directory outside Git repositories ({detail})")
+    lines = os.fsdecode(result.stdout).splitlines()
+    # Git before 2.31 echoes the unknown --path-format option instead of failing.
+    if len(lines) != 1 or not os.path.isabs(lines[0]):
+        raise OSError("the default lease directory requires Git 2.31 or later")
+    return Path(lines[0]) / "lease-tool"
+
+
+def lease_clock() -> tuple[str, float]:
+    """Return the boot ID and seconds since boot, including time asleep."""
+    if sys.platform.startswith("linux"):
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        return boot, time.clock_gettime(time.CLOCK_BOOTTIME)
+    if sys.platform == "darwin":
+        result = subprocess.run(
+            ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], capture_output=True
+        )
+        boot = result.stdout.decode("ascii").strip()
+        if result.returncode == 0 and boot:
+            # time.monotonic() starts near zero in each process on macOS.
+            return boot, time.clock_gettime(time.CLOCK_MONOTONIC)
+    raise OSError("this host has no supported boot clock")
+
+
+def seconds_remaining(row: sqlite3.Row, boot: str, tick: float) -> int:
+    if row["boot"] != boot:
+        return 0
+    expires = row["expires"]
+    if not isinstance(expires, (float, int)) or not math.isfinite(expires):
+        raise OSError("invalid expiry in lease record")
+    return max(0, math.ceil(expires - tick))
+
+
+def describe(state: str, lease: sqlite3.Row | dict, left: int) -> str:
+    return (
+        f"{state:8} resource={lease['resource']} holder={lease['holder']} "
+        f"ttl_left={left}s note={lease['note']!r}"
+    )
+
+
+def valid_label(value: str) -> bool:
+    return bool(LABEL_RE.fullmatch(value)) and value not in {".", ".."}
+
+
+class LeaseStore:
+    def __init__(self, db: sqlite3.Connection):
+        self.db = db
+        db.row_factory = sqlite3.Row
+
+    def initialize(self) -> None:
+        # Avoid taking the write lock on every call.
+        if self.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION:
+            return
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            version = self.db.execute("PRAGMA user_version").fetchone()[0]
+            if version == SCHEMA_VERSION:
+                return
+            if version or self.db.execute("SELECT 1 FROM sqlite_master").fetchone():
+                raise OSError(f"unrecognized database schema (version {version})")
+            self.db.execute("""
+                CREATE TABLE leases (
+                    resource TEXT PRIMARY KEY NOT NULL, holder TEXT NOT NULL,
+                    token TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL,
+                    boot TEXT NOT NULL, expires REAL NOT NULL, ttl INTEGER NOT NULL,
+                    note TEXT NOT NULL
+                )
+            """)
+            self.db.execute("""
+                CREATE TABLE events (
+                    id INTEGER PRIMARY KEY, at REAL NOT NULL, event TEXT NOT NULL,
+                    resource TEXT NOT NULL, holder TEXT NOT NULL, token TEXT NOT NULL,
+                    previous_holder TEXT, ttl INTEGER, note TEXT NOT NULL
+                )
+            """)
+            self.db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    def run(self, args: argparse.Namespace) -> tuple[int, str]:
+        if args.command == "status":
+            return self.status(args.resource)
+
+        with self.db:
+            if args.command != "check":
+                self.db.execute("BEGIN IMMEDIATE")
+            row = self.db.execute(
+                "SELECT * FROM leases WHERE resource = ?", (args.resource,)
+            ).fetchone()
+            owner = None if row is None else (row["holder"], row["token"])
+            owned = owner == (args.holder, args.token)
+
+            if args.command == "release":
+                if row is not None and not owned:
+                    return 1, f"REPLACED resource={args.resource}"
+                if owned:
+                    self.db.execute(
+                        "DELETE FROM leases WHERE resource = ?", (args.resource,)
+                    )
+                event, state = (
+                    ("release", "RELEASED") if owned else ("absent-release", "ABSENT")
+                )
+                self.record_event(args, event, args.token, args.note or "")
+                return 0, f"{state:8} resource={args.resource}"
+
+            boot, tick = lease_clock()
+            left = 0 if row is None else seconds_remaining(row, boot, tick)
+            if args.command == "check":
+                if owned and left:
+                    return 0, describe("GO", row, left)
+                return 1, f"{'NO-GO':8} resource={args.resource}"
+            if args.command == "renew" and not (owned and left):
+                return 1, f"{'NO-GO':8} resource={args.resource}"
+            if args.command == "claim" and left and not args.force:
+                return 1, describe("HELD", row, left)
+
+            now = time.time()
+            if args.command == "claim":
+                token, created = uuid.uuid4().hex, now
+                ttl, note = args.ttl, args.note or ""
+            else:
+                token, created = args.token, row["created"]
+                ttl = row["ttl"] if args.ttl is None else args.ttl
+                note = row["note"] if args.note is None else args.note
+            self.db.execute(
+                "INSERT OR REPLACE INTO leases VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    args.resource,
+                    args.holder,
+                    token,
+                    created,
+                    now,
+                    boot,
+                    tick + ttl,
+                    ttl,
+                    note,
+                ),
+            )
+            replaced = row is not None and not owned
+            event = "forced-claim" if left and replaced else args.command
+            previous = row["holder"] if replaced else None
+            self.record_event(args, event, token, note, previous, ttl)
+            if args.command == "claim":
+                return 0, token
+            lease = {"resource": args.resource, "holder": args.holder, "note": note}
+            return 0, describe("RENEWED", lease, ttl)
+
+    def record_event(
+        self,
+        args: argparse.Namespace,
+        event: str,
+        token: str,
+        note: str,
+        previous_holder: str | None = None,
+        ttl: int | None = None,
+    ) -> None:
+        self.db.execute(
+            """
+            INSERT INTO events
+                (at, event, resource, holder, token, previous_holder, ttl, note)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                time.time(),
+                event,
+                args.resource,
+                args.holder,
+                token,
+                previous_holder,
+                ttl,
+                note,
+            ),
+        )
+
+    def status(self, resource: str | None) -> tuple[int, str]:
+        query, params = "SELECT * FROM leases", ()
+        if resource is not None:
+            query, params = query + " WHERE resource = ?", (resource,)
+        rows = self.db.execute(query + " ORDER BY resource", params).fetchall()
+        if not rows:
+            return 0, f"{'FREE':8} resource={resource}" if resource else ""
+        boot, tick = lease_clock()
+        lines = []
+        for row in rows:
+            left = seconds_remaining(row, boot, tick)
+            lines.append(describe("HELD" if left else "EXPIRED", row, left))
+        return 0, "\n".join(lines)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("command", choices=OPTIONS)
+    parser.add_argument("--resource", help="resource name, folded to lowercase")
+    parser.add_argument("--holder", help="job label")
+    parser.add_argument("--token", help="token printed by claim")
+    parser.add_argument("--ttl", type=int, help=f"seconds, {MIN_TTL} to {MAX_TTL}")
+    parser.add_argument("--note", help="text stored with the lease or release")
+    parser.add_argument(
+        "--force", action="store_true", help="take over an active lease"
+    )
+    parser.add_argument(
+        "--lease-dir", help="existing absolute directory for the database"
+    )
+    parser.add_argument("--env-prefix", default="LEASE_", help="default: LEASE_")
+    args = parser.parse_args()
+    command, prefix = args.command, args.env_prefix
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", prefix):
+        parser.error("invalid environment prefix")
+
+    def setting(name: str) -> str | None:
+        return os.environ.get(prefix + name)
+
+    for option in ("holder", "token", "ttl", "note", "force"):
+        if (
+            getattr(args, option) not in (None, False)
+            and option not in OPTIONS[command]
+        ):
+            parser.error(f"{command} does not accept --{option}")
+    if "token" in OPTIONS[command] and args.token is None:
+        parser.error(f"{command} requires --token")
+    if args.token is not None and not TOKEN_RE.fullmatch(args.token):
+        parser.error("invalid token")
+
+    if command != "status":
+        if args.holder is None:
+            args.holder = setting("HOLDER")
+        if args.holder is None or not valid_label(args.holder):
+            parser.error(f"supply a valid --holder or {prefix}HOLDER")
+        if args.resource is None:
+            args.resource = setting("RESOURCE")
+        if args.resource is None:
+            parser.error(f"supply --resource or {prefix}RESOURCE")
+    if args.resource is not None:
+        if not valid_label(args.resource):
+            parser.error("invalid resource name")
+        args.resource = args.resource.lower()
+
+    if command == "claim" and args.ttl is None:
+        value = setting("TTL")
+        try:
+            args.ttl = DEFAULT_TTL if value is None else int(value)
+        except ValueError:
+            parser.error(f"invalid {prefix}TTL")
+    if args.ttl is not None and not MIN_TTL <= args.ttl <= MAX_TTL:
+        parser.error(f"TTL must be {MIN_TTL} to {MAX_TTL} seconds")
+
+    if args.lease_dir is None:
+        args.lease_dir = setting("DIR")
+    if args.lease_dir is not None and not os.path.isabs(args.lease_dir):
+        parser.error("lease directory must be an absolute path")
+    return args
+
+
+def main() -> int:
+    args = parse_args()
+    try:
+        if args.lease_dir is not None:
+            root = Path(args.lease_dir)
+            # A mistyped path must not silently become a second store.
+            if not root.is_dir():
+                raise OSError(f"lease directory {root} does not exist")
+        else:
+            root = git_lease_dir()
+            root.mkdir(mode=0o700, exist_ok=True)
+        database = root / "leases.sqlite3"
+        # Pre-create the file so group sharing follows the caller's umask.
+        os.close(os.open(database, os.O_CREAT | os.O_RDWR, 0o666))
+        with closing(sqlite3.connect(database, timeout=5)) as db:
+            store = LeaseStore(db)
+            store.initialize()
+            code, message = store.run(args)
+    except (OSError, sqlite3.Error, UnicodeError) as exc:
+        print(f"STORE ERROR: {exc}", file=sys.stderr)
+        return 3
+    if args.command == "status":
+        message = "\n".join(filter(None, [f"{'STORE':8} path={database}", message]))
+    print(message, file=sys.stderr if code else sys.stdout)
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
